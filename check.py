@@ -22,11 +22,12 @@ SITE = os.environ.get("WATCH_SITE", "https://161-33-191-137.sslip.io/live/")   #
 WATCH = {"data/index.json": "index", "data/night.json": "night", "data/status.json": "status", "data/wind.json": "wind", "data/sat_notice.json": "notice"}   # 예전 파일 이름 → watch.json 안 칸
 NOTICE_LIM, NOTICE_FAIL = 150, 6                # 위성센터 공지 확인(서버 30분마다): 이 분 넘게 멈췄거나 이 횟수 연속 실패면 알림(약 3시간, 2026-11-04 연구자)
 REMIND_EVE = 17                                 # 점검 전날 이 시 뒤 첫 실행에 한 번 더 알림. 당일은 HB 시각 뒤 첫 실행
-KEEP = ("hb", "walert", "wsince", "nalert", "nsince", "nseen", "nrem", "jbad", "jpend", "rota", "pvday")   # 멈춤 · 복구 때도 지키는 상태 칸
+KEEP = ("hb", "walert", "wsince", "nalert", "nsince", "nseen", "nrem", "jbad", "jpend", "rota", "pvday", "kpxbad")   # 멈춤 · 복구 때도 지키는 상태 칸
 DAY = ((5, 40), (17, 10), 60)                   # (시작, 끝, 멈춤 판단 분: 마지막 결과의 발표 시각부터) 한국 시각
 NIGHT = ((17, 40), (5, 40), 110)                # 자정을 넘김
 NIGHT_W = (18, 40)                              # 겨울(NIGHT_SKIP17 기간) 밤 시작: 17:00 단기가 없어 18:00 단기가 나온 뒤부터(2026-11-20 연구자)
 DAWN_START, DAWN_FROM = 5, "2026-11-03"         # 새벽 N1 첫 시 · 시작 날짜(2026-11-03 연구자: 05시부터)
+KPX_STALE_MIN = 40                              # KPX 5분 자료의 마지막 칸이 이 분 넘게 같으면 알림, 다시 들어오면 복구 알림(kpx-age-v1, 2026-12-01 연구자 「KPX 멈추면 알림」)
 SERVER_SILENT_MIN = 40                          # status.json 이 이것과 멈춤 판단 분 중 큰 값보다 오래됐으면 서버 응답 없음으로 봄(판단하지 않는 시간엔 보지 않음)
 WIND_LIM = 60                                   # 풍력 바람 자료(data/wind.json, 서버 20분마다)가 이 분보다 오래되면 멈춤 알림(2026-10-31 연구자)
 JOBS = (("demand", "수요 실적", 60), ("target", "수요 기온 · 예보", 180), ("windcf", "전국 풍력", 60), ("hazard", "위험기상", 150), ("kim", "KIM 예보", 180), ("ens", "밤 앙상블", 150),
@@ -184,6 +185,19 @@ def jobs(now, st):
             send(f"📅 근무표가 {end} 에 끝납니다 · {left}일 남음\n· 다음 근무표를 운영에 보내 주세요"); st["rota"] = end
 
 
+def kpxwatch(now, st):
+    """KPX 실시간 5분 자료가 멈췄는지(서버가 마지막 칸 시각을 알려 줌): 멈춤 때 한 번, 복구 때 한 번 알림"""
+    k = (_W.get("w") or {}).get("kpx") or {}; a = k.get("age_min")
+    if a is None:
+        return
+    if a >= KPX_STALE_MIN and not st.get("kpxbad"):
+        send(f"⚠ KPX 실시간 자료 멈춤 · {now:%m-%d %H:%M} KST\n전력거래소 5분 자료의 마지막 칸이 {k.get('last')} 입니다({a}분째 같음).\n수요 매시 재예측이 그 시각까지만 계산됩니다. 자료가 다시 들어오면 알려 드립니다.")
+        st["kpxbad"] = k.get("last")
+    elif a < KPX_STALE_MIN and st.get("kpxbad"):
+        send(f"✅ KPX 실시간 자료 복구 · {now:%m-%d %H:%M} KST\n마지막 칸 {k.get('last')}. 다음 정시 재예측부터 따라잡습니다.")
+        st["kpxbad"] = None
+
+
 def pvwatch(now, st):
     """발전량 오차 감시(서버 매일 10:40) 결과에 문제가 있으면 그날 한 번 알림(2026-11-28 연구자 「문제가 있으면 바로 오게」): 오차 단계가 정상이 아님 · 이상치 발표 · 입력 자료 오류 발표"""
     p = (_W.get("w") or {}).get("pvw") or {}; d = p.get("day")
@@ -297,6 +311,10 @@ def main():
         jobs(now, st)
     except Exception as e:
         print("자동 작업 확인 실패:", e)
+    try:
+        kpxwatch(now, st)
+    except Exception as e:
+        print("KPX 자료 확인 실패:", e)
     try:
         pvwatch(now, st)
     except Exception as e:
