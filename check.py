@@ -22,12 +22,13 @@ SITE = os.environ.get("WATCH_SITE", "https://161-33-191-137.sslip.io/live/")   #
 WATCH = {"data/index.json": "index", "data/night.json": "night", "data/status.json": "status", "data/wind.json": "wind", "data/sat_notice.json": "notice"}   # 예전 파일 이름 → watch.json 안 칸
 NOTICE_LIM, NOTICE_FAIL = 150, 6                # 위성센터 공지 확인(서버 30분마다): 이 분 넘게 멈췄거나 이 횟수 연속 실패면 알림(약 3시간, 2026-11-04 연구자)
 REMIND_EVE = 17                                 # 점검 전날 이 시 뒤 첫 실행에 한 번 더 알림. 당일은 HB 시각 뒤 첫 실행
-KEEP = ("hb", "walert", "wsince", "nalert", "nsince", "nseen", "nrem", "jbad", "jpend", "rota", "pvday", "kpxbad")   # 멈춤 · 복구 때도 지키는 상태 칸
+KEEP = ("hb", "walert", "wsince", "nalert", "nsince", "nseen", "nrem", "jbad", "jpend", "rota", "pvday", "kpxbad", "ewx")   # 멈춤 · 복구 때도 지키는 상태 칸
 DAY = ((5, 40), (17, 10), 60)                   # (시작, 끝, 멈춤 판단 분: 마지막 결과의 발표 시각부터) 한국 시각
 NIGHT = ((17, 40), (5, 40), 110)                # 자정을 넘김
 NIGHT_W = (18, 40)                              # 겨울(NIGHT_SKIP17 기간) 밤 시작: 17:00 단기가 없어 18:00 단기가 나온 뒤부터(2026-11-20 연구자)
 DAWN_START, DAWN_FROM = 5, "2026-11-03"         # 새벽 N1 첫 시 · 시작 날짜(2026-11-03 연구자: 05시부터)
 KPX_STALE_MIN = 40                              # KPX 5분 자료의 마지막 칸이 이 분 넘게 같으면 알림, 다시 들어오면 복구 알림(kpx-age-v1, 2026-12-01 연구자 「KPX 멈추면 알림」)
+EWX_LATE = 30                                   # 에너지기상 아침 자동 실행이 정한 시각 + 이 분까지 안 돌면 알림(ewx-watch-v1, 2026-12-07 연구자 「1·2번 진행」)
 SERVER_SILENT_MIN = 40                          # status.json 이 이것과 멈춤 판단 분 중 큰 값보다 오래됐으면 서버 응답 없음으로 봄(판단하지 않는 시간엔 보지 않음)
 WIND_LIM = 60                                   # 풍력 바람 자료(data/wind.json, 서버 20분마다)가 이 분보다 오래되면 멈춤 알림(2026-10-31 연구자)
 JOBS = (("demand", "수요 실적", 60), ("target", "수요 기온 · 예보", 180), ("windcf", "전국 풍력", 60), ("hazard", "위험기상", 150), ("kim", "KIM 예보", 180), ("ens", "밤 앙상블", 150),
@@ -215,6 +216,33 @@ def pvwatch(now, st):
     st["pvday"] = d
 
 
+def ewxwatch(now, st):
+    """에너지기상 아침 보고서: 자동 실행이 안 돌았거나, 자동 다시 받기(9시까지) 뒤에도 기상청 자료를 못 받았으면 그날 한 번 알림 · 나중에 채워지면 복구 알림(2026-12-07 연구자)"""
+    e = (_W.get("w") or {}).get("ewx")
+    if not e:
+        return
+    today = now.strftime("%Y-%m-%d"); s = st.get("ewx") or {}
+    if s.get("day") != today:
+        s = {"day": today}
+    hh, mm = map(int, str(e.get("time") or "08:40").split(":"))
+    late = now.hour * 60 + now.minute >= hh * 60 + mm + EWX_LATE
+    bad, tip = None, "기상청이 복구되면 웹에서 ‘자료 새로 받기’를 눌러 주세요."
+    if e.get("day") != today:
+        if late:
+            bad, tip = "상태가 오늘 것으로 바뀌지 않음(자동 실행 예약이 멈췄을 수 있음)", "운영에 알려 주세요."
+    elif e.get("due") and late and not e.get("ran"):
+        bad, tip = f"아침 자동 실행({e.get('time')})이 돌지 않음", "웹에서 ‘자료 새로 받기’를 누르고 운영에 알려 주세요."
+    elif e.get("final") and e.get("auto") and (e.get("failed") or e.get("stopped")):
+        bad = ("오류로 멈춤 · " if e.get("stopped") else "") + "자동 다시 받기 뒤에도 못 받은 자료: " + ", ".join(e.get("failed") or ["(항목 없음)"])
+    if bad and not s.get("sent"):
+        send(f"⚠ 에너지기상 아침 보고서 · {now:%m-%d %H:%M} KST\n모니터링 결과 : 확인 필요\n· {bad}\n· {tip}")
+        s["sent"] = bad
+    elif not bad and s.get("sent") and e.get("day") == today and e.get("ran") and not e.get("running") and not e.get("failed") and not e.get("stopped"):
+        send(f"✅ 에너지기상 복구 · {now:%m-%d %H:%M} KST\n모니터링 결과 : 문제 없음\n· 다시 받아 모두 채움(알림: {s['sent'][:40]})")
+        s["sent"] = None
+    st["ewx"] = s
+
+
 def notice_text(it, head):
     """위성 공지 한 건 → 알림 글"""
     W = "일월화수목금토"; w = "일시 미정(공지 확인)"
@@ -319,6 +347,10 @@ def main():
         pvwatch(now, st)
     except Exception as e:
         print("오차 감시 확인 실패:", e)
+    try:
+        ewxwatch(now, st)
+    except Exception as e:
+        print("에너지기상 확인 실패:", e)
     try:
         notice(now, st)
     except Exception as e:
