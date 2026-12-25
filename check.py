@@ -22,13 +22,15 @@ SITE = os.environ.get("WATCH_SITE", "https://161-33-191-137.sslip.io/live/")   #
 WATCH = {"data/index.json": "index", "data/night.json": "night", "data/status.json": "status", "data/wind.json": "wind", "data/sat_notice.json": "notice"}   # 예전 파일 이름 → watch.json 안 칸
 NOTICE_LIM, NOTICE_FAIL = 150, 6                # 위성센터 공지 확인(서버 30분마다): 이 분 넘게 멈췄거나 이 횟수 연속 실패면 알림(약 3시간, 2026-11-04 연구자)
 REMIND_EVE = 17                                 # 점검 전날 이 시 뒤 첫 실행에 한 번 더 알림. 당일은 HB 시각 뒤 첫 실행
-KEEP = ("hb", "walert", "wsince", "nalert", "nsince", "nseen", "nrem", "jbad", "jpend", "rota", "pvday", "kpxbad", "ewx")   # 멈춤 · 복구 때도 지키는 상태 칸
+KEEP = ("hb", "walert", "wsince", "nalert", "nsince", "nseen", "nrem", "jbad", "jpend", "rota", "pvday", "kpxbad", "ewx", "dfc")   # 멈춤 · 복구 때도 지키는 상태 칸
 DAY = ((5, 40), (17, 10), 60)                   # (시작, 끝, 멈춤 판단 분: 마지막 결과의 발표 시각부터) 한국 시각
 NIGHT = ((17, 40), (5, 40), 110)                # 자정을 넘김
 NIGHT_W = (18, 40)                              # 겨울(NIGHT_SKIP17 기간) 밤 시작: 17:00 단기가 없어 18:00 단기가 나온 뒤부터(2026-11-20 연구자)
 DAWN_START, DAWN_FROM = 5, "2026-11-03"         # 새벽 N1 첫 시 · 시작 날짜(2026-11-03 연구자: 05시부터)
 KPX_STALE_MIN = 40                              # KPX 5분 자료의 마지막 칸이 이 분 넘게 같으면 알림, 다시 들어오면 복구 알림(kpx-age-v1, 2026-12-01 연구자 「KPX 멈추면 알림」)
 EWX_LATE = 30                                   # 에너지기상 아침 자동 실행이 정한 시각 + 이 분까지 안 돌면 알림(ewx-watch-v1, 2026-12-07 연구자 「1·2번 진행」)
+DFC_LIM = 130                                   # 수요 예측 계산 기록 · 매시 재예측 · Kepler 가 이 분 넘게 그대로면 알림(매시 작업이 두 번 빠짐, 2026-12-25 연구자)
+DFC_SAVE = ("07:00", "18:30", "23:05")          # 수요 예측을 저장하는 시각(알림 글에 씀)
 SERVER_SILENT_MIN = 40                          # status.json 이 이것과 멈춤 판단 분 중 큰 값보다 오래됐으면 서버 응답 없음으로 봄(판단하지 않는 시간엔 보지 않음)
 WIND_LIM = 60                                   # 풍력 바람 자료(data/wind.json, 서버 20분마다)가 이 분보다 오래되면 멈춤 알림(2026-10-31 연구자)
 JOBS = (("demand", "수요 실적", 60), ("target", "수요 기온 · 예보", 180), ("windcf", "전국 풍력", 60), ("hazard", "위험기상", 150), ("kim", "KIM 예보", 180), ("ens", "밤 앙상블", 150),
@@ -243,6 +245,47 @@ def ewxwatch(now, st):
     st["ewx"] = s
 
 
+def dfcbad(now):
+    """수요예측이 빈 곳 {칸: 글}. 서버 값이 없으면 None"""
+    f = (_W.get("w") or {}).get("dfc") or {}
+    if not f.get("calc"):
+        return None
+    today = now.strftime("%Y-%m-%d"); bad = {}
+    nm = lambda d: ("오늘" if d == today else "내일") + f"({int(d[5:7])}/{int(d[8:])})"
+    ages = [c["age"] for c in f["calc"].values() if c.get("age") is not None]
+    if not ages or min(ages) > DFC_LIM:
+        bad["calc"] = "예측 계산 기록이 멈춤: " + (f"{hm(min(ages))} 전이 마지막" if ages else "결과 없음")
+    for d, c in f["calc"].items():
+        if c.get("err") or (c.get("issue") and c.get("blank")):
+            bad["v:" + d] = f"{nm(d)} 예측이 비어 있음: {c.get('err') or str(c['blank']) + '시간 값 없음'} ({c['issue'][11:]} 계산)"
+        elif not c.get("issue") and now.hour * 60 + now.minute >= 60:          # 자정 직후에는 내일 기록이 아직 없음(매시 35분 계산)
+            bad["v:" + d] = f"{nm(d)} 예측 기록이 없음"
+        for i in f.get("saved", {}).get(d) or []:
+            bad[f"s:{d}:{i.get('k')}"] = f"{nm(d)} 저장본({i.get('issue')} 저장)이 비어 있음: {i.get('err')}"
+    for k, n in (("hourly", "매시 재예측"), ("d3", "Kepler 매시 예측")):
+        a = f.get(k)
+        if a is None or a > DFC_LIM:
+            bad[k] = f"{n}이 멈춤: " + ("결과 없음" if a is None else f"{hm(a)} 전 발표가 마지막")
+    return bad
+
+
+def dfcwatch(now, st):
+    """수요예측 빈 값 · 매시 재예측 멈춤: 생기면 한 번, 풀리면 한 번 알림(2026-12-25 연구자 「왜 알림이 안온거야」)"""
+    bad = dfcbad(now)
+    if bad is None:
+        return
+    today = now.strftime("%Y-%m-%d"); old = lambda k: k[:2] in ("v:", "s:") and k[2:12] < today      # 지난 날짜는 말없이 뺌
+    was = {k: v for k, v in (st.get("dfc") or {}).items() if not old(k)}
+    new = {k: v for k, v in bad.items() if k not in was}; back = {k: v for k, v in was.items() if k not in bad and k[:2] != "s:"}   # 저장본은 다시 적히지 않아 복구 알림 없음
+    if new:
+        nx = next((t for t in DFC_SAVE if t > now.strftime("%H:%M")), DFC_SAVE[0])
+        tip = f"\n· 다음 저장 {nx} 전에 고치지 않으면 빈 값이 저장됩니다" if any(k.startswith("v:") for k in new) else ""
+        send(f"⚠ 수요예측 이상 · {now:%m-%d %H:%M} KST\n모니터링 결과 : 확인 필요\n" + "\n".join(f"· {v}" for v in new.values()) + tip + f"\n{SITE}demand.html")
+    if back:
+        send(f"✅ 수요예측 복구 · {now:%m-%d %H:%M} KST\n모니터링 결과 : 문제 없음\n" + "\n".join(f"· 풀림: {v.split(':')[0]}" for v in back.values()))
+    st["dfc"] = {**{k: v for k, v in was.items() if k in bad}, **new}
+
+
 def notice_text(it, head):
     """위성 공지 한 건 → 알림 글"""
     W = "일월화수목금토"; w = "일시 미정(공지 확인)"
@@ -351,6 +394,10 @@ def main():
         ewxwatch(now, st)
     except Exception as e:
         print("에너지기상 확인 실패:", e)
+    try:
+        dfcwatch(now, st)
+    except Exception as e:
+        print("수요예측 확인 실패:", e)
     try:
         notice(now, st)
     except Exception as e:
